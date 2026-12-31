@@ -42,6 +42,7 @@ class _FakeExportEngine implements AudioEngine {
     String filePath, {
     int barCount = kWaveformBarCount,
     void Function(double)? onProgress,
+    int? durationMs,
   }) async =>
       List.filled(barCount, 0.5);
 

@@ -60,7 +60,10 @@ List<double> mergeTimelinePeaks(
       continue;
     }
     final localMs = (centerMs - range.startMs).clamp(0, clip.durationMs);
-    final sourceMs = clip.startMs + localMs;
+    // 变速后输出时间轴上的 localMs 对应源时间轴 localMs * speed
+    final sourceMs = (clip.startMs + localMs * clip.speed)
+        .round()
+        .clamp(clip.startMs, clip.endMs);
     final index = ((sourceMs / source.durationMs) * source.peaks.length)
         .floor()
         .clamp(0, source.peaks.length - 1);
@@ -89,6 +92,12 @@ String timelineSignature(List<AudioClip> clips, List<AudioSource> sources) {
       ..write(clip.fadeInMs)
       ..write('|')
       ..write(clip.fadeOutMs)
+      ..write('|')
+      ..write(clip.speed)
+      ..write('|')
+      ..write(clip.pitchSemitones)
+      ..write('|')
+      ..write(clip.voiceCleanup.name)
       ..write('|')
       ..write(source?.cachedPath ?? '')
       ..write('|')

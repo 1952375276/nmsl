@@ -76,6 +76,7 @@ class FileImportService {
       final peaks = await _engine.extractWaveform(
         cachedPath,
         onProgress: (value) => onProgress?.call(0.2 + 0.8 * value),
+        durationMs: probe.durationMs,
       );
 
       return AudioSource(

@@ -9,6 +9,7 @@ library;
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -16,10 +17,12 @@ import '../../core/constants/audio_constants.dart';
 import '../../core/errors/app_exception.dart';
 import '../../core/utils/audio_playback_coordinator.dart';
 import '../../core/utils/clip_range.dart';
+import '../../core/utils/audio_filters.dart';
 import '../../core/utils/undo_focus.dart';
 import '../../core/utils/undo_redo_stack.dart';
 import '../../domain/models/audio_clip.dart';
 import '../../domain/models/audio_source.dart';
+import '../../infrastructure/player/clip_preview_render_service.dart';
 import '../../infrastructure/player/preview_player_service.dart';
 import '../../infrastructure/player/timeline_preview_service.dart';
 import '../../infrastructure/storage/workbench_storage.dart';
@@ -37,6 +40,11 @@ final mainTrackPlayerProvider = Provider<TimelinePlayerController>((ref) {
   ref.onDispose(service.dispose);
   return service;
 });
+
+/// 单段片段带滤镜（变速/变调/人声清理）试听预合成服务
+final clipPreviewRenderServiceProvider = Provider<ClipPreviewRenderService>(
+  (ref) => ClipPreviewRenderService(),
+);
 
 class SpliceState {
   final List<AudioClip> clips;
@@ -351,6 +359,9 @@ class SpliceNotifier extends Notifier<SpliceState> {
     double volume = kDefaultClipVolume,
     int fadeInMs = kDefaultFadeDurationMs,
     int fadeOutMs = kDefaultFadeDurationMs,
+    double speed = kDefaultClipSpeed,
+    int pitchSemitones = kDefaultPitchSemitones,
+    VoiceCleanupLevel voiceCleanup = VoiceCleanupLevel.off,
   }) {
     _invalidateTimelinePlayback();
     if (state.clips.length >= kMaxSpliceClips) {
@@ -367,6 +378,9 @@ class SpliceNotifier extends Notifier<SpliceState> {
       volume: volume,
       fadeInMs: fadeInMs,
       fadeOutMs: fadeOutMs,
+      speed: speed,
+      pitchSemitones: pitchSemitones,
+      voiceCleanup: voiceCleanup,
     );
     state = state.copyWith(
       clips: [...state.clips, clip],
@@ -401,6 +415,9 @@ class SpliceNotifier extends Notifier<SpliceState> {
       volume: old.volume,
       fadeInMs: old.fadeInMs,
       fadeOutMs: old.fadeOutMs,
+      speed: old.speed,
+      pitchSemitones: old.pitchSemitones,
+      voiceCleanup: old.voiceCleanup,
     );
     if (state.playingClipId == clipId) {
       await stopPlayback();
@@ -443,6 +460,9 @@ class SpliceNotifier extends Notifier<SpliceState> {
     double? volume,
     int? fadeInMs,
     int? fadeOutMs,
+    double? speed,
+    int? pitchSemitones,
+    VoiceCleanupLevel? voiceCleanup,
   }) {
     _invalidateTimelinePlayback();
     final index = state.clips.indexWhere((c) => c.clipId == clipId);
@@ -454,19 +474,135 @@ class SpliceNotifier extends Notifier<SpliceState> {
       return;
     }
     _recordUndo(key: 'clipParams:$clipId');
+    final nextSpeed = speed ?? old.speed;
+    var nextFadeIn = fadeInMs ?? old.fadeInMs;
+    var nextFadeOut = fadeOutMs ?? old.fadeOutMs;
+    // 变速会改变输出时长：淡入淡出超出新时长时按比例收缩，避免滑块调整被校验中断
+    final outputDuration =
+        math.max(1, ((old.endMs - old.startMs) / nextSpeed).round());
+    if (nextFadeIn + nextFadeOut > outputDuration) {
+      final maxFade = outputDuration ~/ 2;
+      nextFadeIn = math.min(nextFadeIn, maxFade);
+      nextFadeOut = math.min(nextFadeOut, outputDuration - nextFadeIn);
+    }
     final updated = AudioClip.fromSource(
       clipId: old.clipId,
       source: source,
       startMs: old.startMs,
       endMs: old.endMs,
       volume: volume ?? old.volume,
-      fadeInMs: fadeInMs ?? old.fadeInMs,
-      fadeOutMs: fadeOutMs ?? old.fadeOutMs,
+      fadeInMs: nextFadeIn,
+      fadeOutMs: nextFadeOut,
+      speed: nextSpeed,
+      pitchSemitones: pitchSemitones ?? old.pitchSemitones,
+      voiceCleanup: voiceCleanup ?? old.voiceCleanup,
     );
     final clips = List<AudioClip>.from(state.clips);
     clips[index] = updated;
     state = state.copyWith(clips: clips, clearError: true);
     _schedulePersist();
+  }
+
+  /// 段内删除中间一段（B2）：把删除区间从片段中挖掉，必要时拆分为前后两段。
+  ///
+  /// - 删除区间必须位于片段内部且不能把片段删空；
+  /// - 删除片段头部/尾部时直接裁剪对应边界；
+  /// - 严格位于中间时把原片段截为左段并在其后插入右段（保留音量，淡入淡出超出新时长时减半钳制）；
+  /// - 返回新插入的右段 clipId；仅裁剪边界时返回 null；非法区间抛 [InvalidClipException]。
+  Future<String?> splitDeleteMiddle(
+    String clipId, {
+    required int deleteStartMs,
+    required int deleteEndMs,
+  }) async {
+    final index = state.clips.indexWhere((c) => c.clipId == clipId);
+    if (index < 0) return null;
+    final old = state.clips[index];
+    final source = state.sources[old.sourceId];
+    if (source == null) {
+      state = state.copyWith(errorMessage: '源文件缓存已失效，请重新导入');
+      return null;
+    }
+    if (deleteStartMs >= deleteEndMs) {
+      throw const InvalidClipException('请选择要删除的区间');
+    }
+    final removeStart = deleteStartMs.clamp(old.startMs, old.endMs);
+    final removeEnd = deleteEndMs.clamp(old.startMs, old.endMs);
+    if (removeEnd <= removeStart) {
+      throw const InvalidClipException('删除区间不在当前片段内');
+    }
+
+    final keepsHead = removeStart > old.startMs;
+    final keepsTail = removeEnd < old.endMs;
+    if (!keepsHead && !keepsTail) {
+      throw const InvalidClipException('不能删除整个片段，请直接删除该片段');
+    }
+    if (keepsHead && removeStart - old.startMs < kMinClipDurationMs) {
+      throw InvalidClipException(
+        '删除后前段不足 ${kMinClipDurationMs ~/ 1000} 秒，请调整选区',
+      );
+    }
+    if (keepsTail && old.endMs - removeEnd < kMinClipDurationMs) {
+      throw InvalidClipException(
+        '删除后后段不足 ${kMinClipDurationMs ~/ 1000} 秒，请调整选区',
+      );
+    }
+
+    if (state.playingClipId == clipId) {
+      await stopPlayback();
+    }
+    _recordUndo();
+    _invalidateTimelinePlayback();
+
+    AudioClip buildPiece({
+      required String id,
+      required int startMs,
+      required int endMs,
+    }) {
+      final duration = endMs - startMs;
+      final maxFade = duration ~/ 2;
+      return AudioClip.fromSource(
+        clipId: id,
+        source: source,
+        startMs: startMs,
+        endMs: endMs,
+        volume: old.volume,
+        fadeInMs: old.fadeInMs > maxFade ? maxFade : old.fadeInMs,
+        fadeOutMs: old.fadeOutMs > maxFade ? maxFade : old.fadeOutMs,
+        speed: old.speed,
+        pitchSemitones: old.pitchSemitones,
+        voiceCleanup: old.voiceCleanup,
+      );
+    }
+
+    final clips = List<AudioClip>.from(state.clips);
+    if (keepsHead && keepsTail) {
+      final left = buildPiece(
+        id: old.clipId,
+        startMs: old.startMs,
+        endMs: removeStart,
+      );
+      final rightId =
+          'clip_${++_clipSeq}_${DateTime.now().microsecondsSinceEpoch}';
+      final right = buildPiece(
+        id: rightId,
+        startMs: removeEnd,
+        endMs: old.endMs,
+      );
+      clips
+        ..removeAt(index)
+        ..insertAll(index, [left, right]);
+      state = state.copyWith(clips: clips, clearError: true);
+      _schedulePersist(immediate: true);
+      return rightId;
+    }
+
+    final trimmed = keepsHead
+        ? buildPiece(id: old.clipId, startMs: old.startMs, endMs: removeStart)
+        : buildPiece(id: old.clipId, startMs: removeEnd, endMs: old.endMs);
+    clips[index] = trimmed;
+    state = state.copyWith(clips: clips, clearError: true);
+    _schedulePersist(immediate: true);
+    return null;
   }
 
   /// 删除片段并回收不再被引用的源文件缓存
@@ -669,6 +805,27 @@ class SpliceNotifier extends Notifier<SpliceState> {
       playbackState: PreviewPlaybackState.loading,
       clearError: true,
     );
+    if (clipNeedsPreviewRender(clip)) {
+      // 变速/变调/人声清理：先用与导出相同的滤镜链合成临时试听文件，再整段播放
+      try {
+        final rendered = await ref
+            .read(clipPreviewRenderServiceProvider)
+            .render(clip, source);
+        if (state.playingClipId != clip.clipId) return;
+        await player.play(
+          rendered,
+          startMs: 0,
+          endMs: clip.durationMs,
+        );
+      } catch (e) {
+        state = state.copyWith(
+          errorMessage: '试听生成失败，请重试：$e',
+          clearPlayingClipId: true,
+          playbackState: PreviewPlaybackState.idle,
+        );
+      }
+      return;
+    }
     await player.play(
       source.cachedPath,
       startMs: clip.startMs,

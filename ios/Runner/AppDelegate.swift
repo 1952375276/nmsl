@@ -123,7 +123,7 @@ private final class ExportDestinationHandler: NSObject, UIDocumentPickerDelegate
 }
 
 @main
-@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate, UNUserNotificationCenterDelegate {
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var exportDestinationHandler: ExportDestinationHandler?
   private var deviceStorageChannel: FlutterMethodChannel?
   private var licenseChannel: FlutterMethodChannel?
@@ -137,7 +137,8 @@ private final class ExportDestinationHandler: NSObject, UIDocumentPickerDelegate
   }
 
   /// 前台也展示导出完成横幅，便于用户在导出页之外收到结果提醒
-  func userNotificationCenter(
+  /// （FlutterAppDelegate 已遵循 UNUserNotificationCenterDelegate，此处覆写代理方法）
+  override func userNotificationCenter(
     _ center: UNUserNotificationCenter,
     willPresent notification: UNNotification,
     withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
@@ -200,10 +201,12 @@ private final class ExportDestinationHandler: NSObject, UIDocumentPickerDelegate
       case "requestPermission", "start", "update":
         if call.method == "requestPermission" {
           center.requestAuthorization(options: [.alert, .sound]) { granted, error in
-            if let error = error {
-              result(FlutterError(code: "NOTIFICATION_PERMISSION_FAILED", message: error.localizedDescription, details: nil))
-            } else {
-              result(granted)
+            DispatchQueue.main.async {
+              if let error = error {
+                result(FlutterError(code: "NOTIFICATION_PERMISSION_FAILED", message: error.localizedDescription, details: nil))
+              } else {
+                result(granted)
+              }
             }
           }
         } else {
@@ -223,10 +226,12 @@ private final class ExportDestinationHandler: NSObject, UIDocumentPickerDelegate
           trigger: nil
         )
         center.add(request) { error in
-          if let error = error {
-            result(FlutterError(code: "NOTIFICATION_FAILED", message: error.localizedDescription, details: nil))
-          } else {
-            result(nil)
+          DispatchQueue.main.async {
+            if let error = error {
+              result(FlutterError(code: "NOTIFICATION_FAILED", message: error.localizedDescription, details: nil))
+            } else {
+              result(nil)
+            }
           }
         }
       default:

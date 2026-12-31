@@ -105,7 +105,9 @@ class _FakeEngine implements AudioEngine {
       const AudioProbeResult(durationMs: 10000, sampleRate: 44100, channels: 2, codecName: 'pcm');
   @override
   Future<List<double>> extractWaveform(String filePath,
-          {int barCount = kWaveformBarCount, void Function(double)? onProgress}) async =>
+          {int barCount = kWaveformBarCount,
+          void Function(double)? onProgress,
+          int? durationMs}) async =>
       List.filled(barCount, 0.5);
   @override
   Future<String> export({

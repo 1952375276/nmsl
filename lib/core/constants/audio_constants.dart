@@ -37,6 +37,23 @@ const int kWaveformBarCount = 1600;
 /// 波形抽稀临时 PCM 采样率（1000Hz 单声道 16-bit，文档 2.5 节）
 const int kWaveformPcmSampleRate = 1000;
 
+/// 长音频波形分段解码：时长超过阈值时按窗口分段解码，减少单次解码耗时与内存峰值
+const int kWaveformChunkThresholdMs = 10 * 60 * 1000; // 10 分钟
+const int kWaveformChunkWindowMs = 5 * 60 * 1000; // 每段 5 分钟
+
+/// 波形多级缩略的粗粒度柱子数（缓存高分辨率峰值，可按任意 barCount 降采样）
+const int kWaveformCoarseBarCount = 200;
+
+/// 片段变速范围（B3：0.5x ~ 2.0x，不变调）
+const double kMinClipSpeed = 0.5;
+const double kMaxClipSpeed = 2.0;
+const double kDefaultClipSpeed = 1.0;
+
+/// 片段变调范围（B3：-12 ~ +12 半音）
+const int kMinPitchSemitones = -12;
+const int kMaxPitchSemitones = 12;
+const int kDefaultPitchSemitones = 0;
+
 /// 统一归一化采样率与声道（F-08）
 const int kNormalizedSampleRate = 44100;
 const int kNormalizedChannels = 2;

@@ -15,9 +15,11 @@ import '../../../core/errors/app_exception.dart';
 import '../../../core/utils/app_toast.dart';
 import '../../../core/utils/clip_range.dart';
 import '../../../core/utils/time_formatter.dart';
+import '../../../domain/models/audio_clip.dart';
 import '../../../infrastructure/player/preview_player_service.dart';
 import '../../splice/splice_provider.dart';
 import 'clip_waveform.dart';
+import 'waveform_trimmer.dart';
 
 /// 弹出片段底部操作框
 Future<void> showClipEditSheet(
@@ -38,13 +40,40 @@ Future<void> showClipEditSheet(
   );
 }
 
-class ClipEditSheetContent extends ConsumerWidget {
+class ClipEditSheetContent extends ConsumerStatefulWidget {
   const ClipEditSheetContent({super.key, required this.clipId});
 
   final String clipId;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<ClipEditSheetContent> createState() =>
+      _ClipEditSheetContentState();
+}
+
+class _ClipEditSheetContentState extends ConsumerState<ClipEditSheetContent> {
+  /// 删除中段选区（绝对毫秒，位于当前片段内部）；为空时按片段中间 1/3 生成默认值
+  int? _deleteStartMs;
+  int? _deleteEndMs;
+
+  ({int start, int end}) _resolveDeleteSelection(AudioClip clip) {
+    final clipDuration = clip.endMs - clip.startMs;
+    final defaultStart =
+        clip.startMs + ((clipDuration ~/ 3) ~/ 100) * 100;
+    final defaultEnd = clip.endMs - ((clipDuration ~/ 3) ~/ 100) * 100;
+    var start = _deleteStartMs ?? defaultStart;
+    var end = _deleteEndMs ?? defaultEnd;
+    start = start.clamp(clip.startMs, clip.endMs - kMinClipDurationMs);
+    end = end.clamp(clip.startMs + kMinClipDurationMs, clip.endMs);
+    if (end - start < kMinClipDurationMs) {
+      start = clip.startMs;
+      end = clip.endMs;
+    }
+    return (start: start, end: end);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final clipId = widget.clipId;
     final splice = ref.watch(spliceProvider);
     final index = splice.clips.indexWhere((c) => c.clipId == clipId);
     if (index < 0) {
@@ -234,6 +263,133 @@ class ClipEditSheetContent extends ConsumerWidget {
               onChanged: (v) =>
                   notifier.updateClipParams(clipId, fadeOutMs: v.round()),
             ),
+            const Divider(height: 20),
+            _SliderRow(
+              label: '变速 ${clip.speed.toStringAsFixed(2)}x',
+              value: clip.speed,
+              min: kMinClipSpeed,
+              max: kMaxClipSpeed,
+              divisions: 15,
+              onChanged: (v) => notifier.updateClipParams(
+                clipId,
+                speed: double.parse(v.toStringAsFixed(2)),
+              ),
+            ),
+            _SliderRow(
+              label:
+                  '变调 ${clip.pitchSemitones >= 0 ? '+' : ''}${clip.pitchSemitones} 半音',
+              value: clip.pitchSemitones.toDouble(),
+              min: kMinPitchSemitones.toDouble(),
+              max: kMaxPitchSemitones.toDouble(),
+              divisions: kMaxPitchSemitones - kMinPitchSemitones,
+              onChanged: (v) =>
+                  notifier.updateClipParams(clipId, pitchSemitones: v.round()),
+            ),
+            Text(
+              '变速后播放/导出时长 ${formatMillis(clip.durationMs)}',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 8),
+            Text('人声清理', style: Theme.of(context).textTheme.titleSmall),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final level in VoiceCleanupLevel.values)
+                  ChoiceChip(
+                    key: ValueKey('voice_cleanup_${level.name}'),
+                    label: Text(level.label),
+                    selected: clip.voiceCleanup == level,
+                    onSelected: (_) => notifier.updateClipParams(
+                      clipId,
+                      voiceCleanup: level,
+                    ),
+                  ),
+              ],
+            ),
+            const Divider(height: 20),
+            Text('删除中间一段', style: Theme.of(context).textTheme.titleSmall),
+            const SizedBox(height: 4),
+            Text(
+              '拖动两段手柄选出要删除的区间，确认后原片段会拆成前后两段并自动接入撤销。',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 8),
+            if (clip.sourceDurationMs < kMinClipDurationMs * 2 + 200)
+              Text(
+                '片段较短，删除区间后至少需保留 0.5 秒',
+                style: Theme.of(context).textTheme.bodySmall,
+              )
+            else
+              Builder(
+                builder: (context) {
+                  final selection = _resolveDeleteSelection(clip);
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Container(
+                        height: 72,
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        child: WaveformTrimmer(
+                          peaks: source?.peaks ?? const [],
+                          startMs: selection.start,
+                          endMs: selection.end,
+                          durationMs: source?.durationMs ?? clip.endMs,
+                          height: 72,
+                          onStartChanged: (v) => setState(() {
+                            _deleteStartMs = v.clamp(
+                              clip.startMs,
+                              selection.end - kMinClipDurationMs,
+                            );
+                          }),
+                          onEndChanged: (v) => setState(() {
+                            _deleteEndMs = v.clamp(
+                              selection.start + kMinClipDurationMs,
+                              clip.endMs,
+                            );
+                          }),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '将删除 ${formatMillis(selection.end - selection.start)}'
+                              '（${formatMillis(selection.start)} ~ ${formatMillis(selection.end)}）',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ),
+                          OutlinedButton.icon(
+                            key: const ValueKey('split_delete_button'),
+                            onPressed: () async {
+                              try {
+                                final added = await notifier.splitDeleteMiddle(
+                                  clipId,
+                                  deleteStartMs: selection.start,
+                                  deleteEndMs: selection.end,
+                                );
+                                if (!context.mounted) return;
+                                AppToast.show(
+                                  context,
+                                  added != null
+                                      ? '已删除中段并拆分为两段'
+                                      : '已删除选中区间',
+                                );
+                                Navigator.pop(context);
+                              } catch (e) {
+                                showError(e);
+                              }
+                            },
+                            icon: const Icon(Icons.content_cut, size: 18),
+                            label: const Text('删除选中中段'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  );
+                },
+              ),
           ],
         ),
       ),

@@ -19,14 +19,21 @@ import 'package:ffmpeg_kit_flutter_new_audio/return_code.dart';
 
 import '../../core/constants/audio_constants.dart';
 import '../../core/errors/app_exception.dart';
+import '../../core/utils/audio_filters.dart';
 import '../../core/utils/file_cache_manager.dart';
 import '../../core/utils/waveform_peaks.dart';
 import '../../domain/models/audio_clip.dart';
 import '../../domain/models/audio_source.dart';
 import '../../domain/models/export_config.dart';
 import '../../domain/repositories/audio_engine.dart';
+import '../storage/waveform_cache.dart';
 
 class FfmpegAudioEngine implements AudioEngine {
+  FfmpegAudioEngine({WaveformCache? waveformCache})
+      : _waveformCache = waveformCache ?? WaveformCache();
+
+  final WaveformCache _waveformCache;
+
   /// 当前正在执行的 FFmpeg 会话 ID，供 cancel() 终止
   int? _activeSessionId;
   bool _cancelled = false;
@@ -100,10 +107,46 @@ class FfmpegAudioEngine implements AudioEngine {
     String filePath, {
     int barCount = kWaveformBarCount,
     void Function(double)? onProgress,
+    int? durationMs,
   }) async {
+    // 1) 多级波形缓存命中：直接降采样返回，跳过 FFmpeg 解码
+    final cached = await _waveformCache.load(filePath, barCount: barCount);
+    if (cached != null && cached.length == barCount) {
+      onProgress?.call(1.0);
+      return cached;
+    }
+
     onProgress?.call(0.05);
+    final totalMs = durationMs ?? 0;
+    final List<double> peaks;
+    if (totalMs >= kWaveformChunkThresholdMs && totalMs > 0) {
+      peaks = await _extractChunkedWaveform(
+        filePath,
+        barCount: barCount,
+        durationMs: totalMs,
+        onProgress: onProgress,
+      );
+    } else {
+      peaks = await _extractWholeWaveform(
+        filePath,
+        barCount: barCount,
+        onProgress: onProgress,
+      );
+    }
+    await _waveformCache.save(filePath, peaks);
+    onProgress?.call(1.0);
+    return peaks;
+  }
+
+  /// 短音频单次解码全量波形
+  Future<List<double>> _extractWholeWaveform(
+    String filePath, {
+    required int barCount,
+    void Function(double)? onProgress,
+  }) async {
     final workDir = await FileCacheManager.workDir;
-    final pcmPath = '${workDir.path}/wave_${DateTime.now().microsecondsSinceEpoch}.pcm';
+    final pcmPath =
+        '${workDir.path}/wave_${DateTime.now().microsecondsSinceEpoch}.pcm';
 
     try {
       // Step 1: 极速解码为 1000Hz 单声道 16-bit 小端 PCM（文档 2.5 节 2）
@@ -128,16 +171,75 @@ class FfmpegAudioEngine implements AudioEngine {
 
       onProgress?.call(0.75);
       // Step 2: 在后台 Isolate 中分桶计算振幅包络，避免阻塞 UI（文档 2.7 避坑规范 2）
-      final peaks = await Isolate.run(
+      return await Isolate.run(
         () => computeWaveformPeaksFromFile(pcmPath, barCount),
       );
-      onProgress?.call(1.0);
-      return peaks;
     } finally {
       _activeSessionId = null;
       // Step 3: 立即删除临时 PCM，仅保留内存中的 peaks
       await FileCacheManager.deleteIfExists(pcmPath);
     }
+  }
+
+  /// 长音频按时间窗口分段解码（默认每段 5 分钟），逐段抽稀后合并为全局峰值，
+  /// 避免一次性解码整轨造成的耗时卡顿与临时 PCM 内存峰值。
+  Future<List<double>> _extractChunkedWaveform(
+    String filePath, {
+    required int barCount,
+    required int durationMs,
+    void Function(double)? onProgress,
+  }) async {
+    final workDir = await FileCacheManager.workDir;
+    final segments = <({int startMs, int endMs, List<double> peaks})>[];
+    final chunkCount =
+        (durationMs / kWaveformChunkWindowMs).ceil().clamp(1, 1000);
+    final chunkProgressSpan = 0.9 / chunkCount;
+
+    for (var i = 0; i < chunkCount; i++) {
+      final startMs = i * kWaveformChunkWindowMs;
+      final endMs = math.min(durationMs, startMs + kWaveformChunkWindowMs);
+      final lengthMs = endMs - startMs;
+      if (lengthMs <= 0) break;
+      final pcmPath =
+          '${workDir.path}/wave_chunk_${i}_${DateTime.now().microsecondsSinceEpoch}.pcm';
+      try {
+        final session = await FFmpegKit.executeWithArguments([
+          '-y',
+          '-ss',
+          _seconds(startMs),
+          '-t',
+          _seconds(lengthMs),
+          '-i',
+          filePath,
+          '-ac',
+          '1',
+          '-ar',
+          '$kWaveformPcmSampleRate',
+          '-f',
+          's16le',
+          pcmPath,
+        ]);
+        _activeSessionId = session.getSessionId();
+        final returnCode = await session.getReturnCode();
+        if (!ReturnCode.isSuccess(returnCode)) {
+          final logs = await session.getLogsAsString();
+          throw AudioEngineException('波形提取失败：$logs');
+        }
+        final localBars = math.max(
+          4,
+          (barCount * lengthMs / durationMs).round(),
+        );
+        final chunkPeaks = await Isolate.run(
+          () => computeWaveformPeaksFromFile(pcmPath, localBars),
+        );
+        segments.add((startMs: startMs, endMs: endMs, peaks: chunkPeaks));
+        onProgress?.call(0.05 + chunkProgressSpan * (i + 1));
+      } finally {
+        _activeSessionId = null;
+        await FileCacheManager.deleteIfExists(pcmPath);
+      }
+    }
+    return mergeSegmentPeaks(segments, durationMs, barCount);
   }
 
   @override
@@ -171,7 +273,7 @@ class FfmpegAudioEngine implements AudioEngine {
       }
       if (clip.startMs < 0 ||
           clip.endMs > source.durationMs ||
-          clip.durationMs < kMinClipDurationMs) {
+          clip.sourceDurationMs < kMinClipDurationMs) {
         throw const InvalidClipException('片段裁剪区间不合法，请重新调整');
       }
 
@@ -185,21 +287,11 @@ class FfmpegAudioEngine implements AudioEngine {
         source.cachedPath,
       ]);
 
-      final chain = <String>[
-        'aresample=$kNormalizedSampleRate',
-        'aformat=sample_fmts=fltp:channel_layouts=stereo',
-        'asetpts=PTS-STARTPTS',
-        'volume=${clip.volume.toStringAsFixed(3)}',
-      ];
-      if (clip.fadeInMs > 0) {
-        chain.add('afade=t=in:st=0:d=${_seconds(clip.fadeInMs)}');
-      }
-      if (clip.fadeOutMs > 0) {
-        chain.add(
-          'afade=t=out:st=${_seconds(clip.durationMs - clip.fadeOutMs)}'
-          ':d=${_seconds(clip.fadeOutMs)}',
-        );
-      }
+      // 统一滤镜链：音量、人声清理、变调（补偿）、变速、淡入淡出（见 audio_filters.dart）
+      final chain = buildClipFilters(
+        clip,
+        sampleRate: kNormalizedSampleRate,
+      );
       filters.add('[$i:a]${chain.join(',')}[a$i]');
     }
 

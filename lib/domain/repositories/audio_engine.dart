@@ -31,11 +31,13 @@ abstract class AudioEngine {
   Future<AudioProbeResult> probe(String filePath);
 
   /// 流式抽稀波形峰值，返回归一化振幅数组 [0.0 .. 1.0]（文档 2.5 节 2）
-  /// [onProgress] 为 0.0~1.0 的加载进度
+  /// [onProgress] 为 0.0~1.0 的加载进度；
+  /// 传入 [durationMs] 且为长音频时按时间窗口分段解码，默认单次解码。
   Future<List<double>> extractWaveform(
     String filePath, {
     int barCount = kWaveformBarCount,
     void Function(double)? onProgress,
+    int? durationMs,
   });
 
   /// 按 [clips] 顺序裁剪、跨源归一化、防爆音淡入淡出并编码导出（文档 2.5 节 3）
