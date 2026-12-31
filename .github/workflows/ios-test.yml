@@ -1,0 +1,99 @@
+name: iOS Test IPA (unsigned + obfuscated)
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_base_url:
+        description: '授权后台地址（默认使用项目内 AppConfig 的配置）'
+        required: false
+        default: 'http://124.223.199.242:6666'
+      build_name:
+        description: '版本号，例如 1.0.1（留空则用 pubspec.yaml 的 version）'
+        required: false
+        default: ''
+      build_number:
+        description: '构建号，例如 2（留空则用 pubspec.yaml 的 version）'
+        required: false
+        default: ''
+
+concurrency:
+  group: ios-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve Flutter project directory
+        id: paths
+        shell: bash
+        run: |
+          if [ -f pubspec.yaml ] && [ -d ios ]; then
+            echo "app_dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f code/audioclipper/pubspec.yaml ]; then
+            echo "app_dir=code/audioclipper" >> "$GITHUB_OUTPUT"
+          elif [ -f audioclipper/pubspec.yaml ]; then
+            echo "app_dir=audioclipper" >> "$GITHUB_OUTPUT"
+          else
+            echo "找不到 Flutter 工程 pubspec.yaml（期望仓库根、code/audioclipper 或 audioclipper）" >&2
+            exit 1
+          fi
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.50.4
+          channel: stable
+          cache: true
+
+      - name: Show toolchain versions
+        run: |
+          flutter --version
+          xcodebuild -version
+
+      - name: Build iOS release (no codesign, obfuscated)
+        working-directory: ${{ steps.paths.outputs.app_dir }}
+        env:
+          LICENSE_API_BASE_URL: ${{ inputs.api_base_url }}
+          BUILD_NAME: ${{ inputs.build_name }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          flutter pub get
+          set -- flutter build ios --release --no-codesign \
+            --obfuscate --split-debug-info=build/symbols \
+            --dart-define=LICENSE_API_BASE_URL="$LICENSE_API_BASE_URL"
+          if [ -n "$BUILD_NAME" ]; then
+            set -- "$@" "--build-name=$BUILD_NAME"
+          fi
+          if [ -n "$BUILD_NUMBER" ]; then
+            set -- "$@" "--build-number=$BUILD_NUMBER"
+          fi
+          "$@"
+
+      - name: Package unsigned IPA
+        working-directory: ${{ steps.paths.outputs.app_dir }}
+        run: |
+          cd build/ios/iphoneos
+          rm -rf Payload Runner-unsigned.ipa
+          mkdir -p Payload
+          cp -R Runner.app Payload/
+          zip -rq Runner-unsigned.ipa Payload
+          ls -lh Runner-unsigned.ipa
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-ipa
+          path: ${{ steps.paths.outputs.app_dir }}/build/ios/iphoneos/Runner-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload Dart symbols (keep private)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-symbols
+          path: ${{ steps.paths.outputs.app_dir }}/build/symbols/
+          if-no-files-found: error
