@@ -151,12 +151,15 @@ class ExportState {
     String? successMessage,
     String? errorMessage,
     bool? cancelled,
+    InterruptedExportInfo? interruptedExport,
+    bool? canRetryError,
     bool clearOutputPath = false,
     bool clearLibraryLocation = false,
     bool clearSavedDestination = false,
     bool clearWorkId = false,
     bool clearSuccess = false,
     bool clearError = false,
+    bool clearInterruptedExport = false,
   }) =>
       ExportState(
         format: format ?? this.format,
@@ -179,6 +182,12 @@ class ExportState {
         errorMessage:
             clearError ? null : (errorMessage ?? this.errorMessage),
         cancelled: cancelled ?? this.cancelled,
+        interruptedExport: clearInterruptedExport
+            ? null
+            : (interruptedExport ?? this.interruptedExport),
+        canRetryError: clearError
+            ? (canRetryError ?? false)
+            : (canRetryError ?? this.canRetryError),
       );
 }
 
@@ -186,9 +195,39 @@ class ExportNotifier extends Notifier<ExportState> {
   bool _running = false;
   bool _sharing = false;
   bool _nameEdited = false;
+  bool _restoreStarted = false;
+  bool _disposed = false;
+  int _lastNotifiedPercent = -1;
+  DateTime? _lastNotifyAt;
 
   @override
-  ExportState build() => const ExportState();
+  ExportState build() {
+    _disposed = false;
+    ref.onDispose(() => _disposed = true);
+    if (!_restoreStarted) {
+      _restoreStarted = true;
+      unawaited(_restoreInterrupted());
+    }
+    return const ExportState();
+  }
+
+  Future<void> _restoreInterrupted() async {
+    final info = await ref.read(exportProgressStorageProvider).load();
+    if (info == null || _disposed) return;
+    state = state.copyWith(interruptedExport: info);
+  }
+
+  /// 清除上次未完成导出的提示标记
+  Future<void> clearInterruptedExport() async {
+    await ref.read(exportProgressStorageProvider).clear();
+    state = state.copyWith(clearInterruptedExport: true);
+  }
+
+  /// 对最近一次失败导出一键重试
+  Future<void> retryExport() async {
+    if (!state.canRetryError || state.busy || _running) return;
+    await startExport();
+  }
 
   /// 根据主轨道内容与当天已有导出记录生成智能默认文件名。
   /// 用户手动输入过文件名后不再自动覆盖。
