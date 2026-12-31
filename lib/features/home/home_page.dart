@@ -17,12 +17,15 @@ import '../../core/utils/app_toast.dart';
 import '../../core/utils/audio_playback_coordinator.dart';
 import '../../core/utils/undo_focus.dart';
 import '../../domain/models/audio_source.dart';
+import '../../infrastructure/storage/demo_audio_service.dart';
+import '../../infrastructure/storage/onboarding_storage.dart';
 import '../editor/editor_provider.dart';
 import '../editor/widgets/add_audio_sheet.dart';
 import '../editor/widgets/main_track.dart';
 import '../editor/widgets/sub_track_carousel.dart';
 import '../library/audio_library_provider.dart';
 import '../library/widgets/import_progress_dialog.dart';
+import 'widgets/first_run_guide.dart';
 import '../splice/splice_provider.dart';
 
 class HomePage extends ConsumerStatefulWidget {
@@ -34,6 +37,23 @@ class HomePage extends ConsumerStatefulWidget {
 
 class _HomePageState extends ConsumerState<HomePage> {
   late final PlaybackCoordinator _coordinator;
+  bool _showGuide = false;
+  bool _demoLoading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_checkDemoGuide());
+  }
+
+  Future<void> _checkDemoGuide() async {
+    final shouldShow = await ref
+        .read(onboardingStorageProvider)
+        .shouldShowDemoGuide();
+    if (mounted && shouldShow) {
+      setState(() => _showGuide = true);
+    }
+  }
 
   @override
   void didChangeDependencies() {
@@ -91,6 +111,12 @@ class _HomePageState extends ConsumerState<HomePage> {
           ),
           actions: [
             IconButton(
+              key: const ValueKey('replay_onboarding_button'),
+              onPressed: _replayGuide,
+              icon: const Icon(Icons.help_outline),
+              tooltip: '重看引导',
+            ),
+            IconButton(
               key: const ValueKey('undo_button'),
               onPressed: canUndo ? () => unawaited(_undo(ref)) : null,
               icon: const Icon(Icons.undo),
@@ -118,7 +144,18 @@ class _HomePageState extends ConsumerState<HomePage> {
           child: editor.sources.isEmpty
               ? (!libraryRestored
                     ? const Center(child: CircularProgressIndicator())
-                    : const Center(child: Text('暂无音频')))
+                    : _showGuide
+                        ? SafeArea(
+                            child: SingleChildScrollView(
+                              padding: const EdgeInsets.all(16),
+                              child: FirstRunGuideCard(
+                                loading: _demoLoading,
+                                onStart: _startDemo,
+                                onSkip: _skipDemo,
+                              ),
+                            ),
+                          )
+                        : const Center(child: Text('暂无音频')))
               : SafeArea(
                   child: SingleChildScrollView(
                     padding: const EdgeInsets.all(16),
@@ -167,6 +204,42 @@ class _HomePageState extends ConsumerState<HomePage> {
     } else if (splice.canRedo) {
       await ref.read(spliceProvider.notifier).redo();
     }
+  }
+
+  Future<void> _startDemo() async {
+    if (_demoLoading) return;
+    setState(() => _demoLoading = true);
+    try {
+      final path = await ref.read(demoAudioServiceProvider).ensureDemoFile();
+      final source = await ref.read(fileImportServiceProvider).cachePickedFile(
+            path,
+            originalName: DemoAudioService.demoName,
+            ext: 'wav',
+          );
+      await ref.read(audioLibraryProvider.notifier).importCachedSource(source);
+      ref.read(editorProvider.notifier).addImportedSource(source);
+      await ref.read(onboardingStorageProvider).markDemoGuideSeen();
+      if (!mounted) return;
+      setState(() {
+        _showGuide = false;
+        _demoLoading = false;
+      });
+      AppToast.show(context, '示例已导入，拖动波形试试裁剪吧');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _demoLoading = false);
+      AppToast.show(context, '示例导入失败，请直接添加音频：$e');
+    }
+  }
+
+  Future<void> _skipDemo() async {
+    await ref.read(onboardingStorageProvider).markDemoGuideSeen();
+    if (mounted) setState(() => _showGuide = false);
+  }
+
+  Future<void> _replayGuide() async {
+    await ref.read(onboardingStorageProvider).resetDemoGuide();
+    if (mounted) setState(() => _showGuide = true);
   }
 
   Future<void> _goExport(BuildContext context, WidgetRef ref) async {

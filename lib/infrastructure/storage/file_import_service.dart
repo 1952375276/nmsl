@@ -37,8 +37,22 @@ class FileImportService {
 
     final originalName = picked.$2;
     final ext = picked.$3;
-    final sourcePath = picked.$1!;
+    return cachePickedFile(
+      picked.$1!,
+      originalName: originalName,
+      ext: ext,
+      onProgress: onProgress,
+    );
+  }
 
+  /// 把本地已存在的音频文件按与用户导入完全一致的流程缓存并提取波形。
+  /// 供内置 20 秒试玩示例复用，确保示例音频与真实导入链路一致。
+  Future<AudioSource> cachePickedFile(
+    String sourcePath, {
+    required String originalName,
+    required String ext,
+    void Function(double)? onProgress,
+  }) async {
     if (await File(sourcePath).length() == 0) {
       throw const UnsupportedAudioException('所选文件为空，请重新选择');
     }

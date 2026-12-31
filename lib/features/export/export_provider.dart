@@ -23,6 +23,7 @@ import '../../domain/models/export_config.dart';
 import '../../domain/models/exported_work.dart';
 import '../../domain/repositories/audio_engine.dart';
 import '../../infrastructure/engine/ffmpeg_audio_engine.dart';
+import '../../infrastructure/export/export_destination_service.dart';
 import '../../infrastructure/export/export_notification_service.dart';
 import '../../infrastructure/storage/export_progress_storage.dart';
 import '../../infrastructure/export/share_service.dart';
@@ -313,6 +314,7 @@ class ExportNotifier extends Notifier<ExportState> {
     // F-15 导出前磁盘空间预估校验（查询失败时不阻塞导出）
     final estimatedBytes = state.estimateBytes(splice.totalDurationMs);
     _running = true;
+    await ref.read(exportNotificationControllerProvider).requestPermission();
     final freeBytes = await ref.read(deviceStorageServiceProvider).freeBytes();
     if (freeBytes != null && freeBytes < estimatedBytes) {
       _running = false;
@@ -320,6 +322,7 @@ class ExportNotifier extends Notifier<ExportState> {
         errorMessage: InsufficientStorageException(
           '手机存储空间不足，请清理后重试（本次导出约需 ${_formatBytes(estimatedBytes)}）',
         ).message,
+        canRetryError: true,
       );
       return;
     }
@@ -355,6 +358,19 @@ class ExportNotifier extends Notifier<ExportState> {
     );
     final wakelock = ref.read(wakelockControllerProvider);
     await wakelock.enable();
+    final notification = ref.read(exportNotificationControllerProvider);
+    final progressStorage = ref.read(exportProgressStorageProvider);
+    final startedAtMs = DateTime.now().millisecondsSinceEpoch;
+    _lastNotifiedPercent = -1;
+    _lastNotifyAt = null;
+    await notification.start('导出中：$name');
+    await progressStorage.save(
+      InterruptedExportInfo(
+        name: suggestedName,
+        progress: 0,
+        startedAtMs: startedAtMs,
+      ),
+    );
 
     try {
       await ref.read(audioEngineProvider).export(
@@ -363,10 +379,28 @@ class ExportNotifier extends Notifier<ExportState> {
             config: config,
             outputPath: tempPath,
             onProgress: (progress) {
+              final clamped = progress.clamp(0.0, 0.99);
               if (state.exporting) {
-                state = state.copyWith(
-                  progress: progress.clamp(0.0, 0.99),
-                );
+                state = state.copyWith(progress: clamped);
+              }
+              final now = DateTime.now();
+              final percent = (clamped * 100).round();
+              if (percent != _lastNotifiedPercent &&
+                  (_lastNotifyAt == null ||
+                      now.difference(_lastNotifyAt!) >=
+                          const Duration(milliseconds: 250))) {
+                _lastNotifiedPercent = percent;
+                _lastNotifyAt = now;
+                unawaited(notification.update(percent, name));
+                if (percent % 10 == 0) {
+                  unawaited(progressStorage.save(
+                    InterruptedExportInfo(
+                      name: suggestedName,
+                      progress: clamped,
+                      startedAtMs: startedAtMs,
+                    ),
+                  ));
+                }
               }
             },
           );
@@ -422,6 +456,7 @@ class ExportNotifier extends Notifier<ExportState> {
       _nameEdited = false;
 
       final location = libraryLocation ?? outputPath;
+      await progressStorage.clear();
       state = state.copyWith(
         exporting: false,
         savingToLibrary: false,
@@ -431,13 +466,20 @@ class ExportNotifier extends Notifier<ExportState> {
         workId: work.id,
         cancelled: false,
         clearError: true,
+        clearInterruptedExport: true,
         successMessage: libraryLocation != null
             ? '导出成功：$location，可在「导出」Tab 查看与管理'
             : '导出成功：$location'
                 '，可在「导出」Tab 查看与管理（${libraryNote ?? '未能存入音乐库'}）',
       );
+      await notification.complete(
+        title: '导出完成',
+        body: state.successMessage ?? suggestedName,
+        failed: false,
+      );
     } on ExportCancelledException {
       await FileCacheManager.deleteIfExists(tempPath);
+      await progressStorage.clear();
       state = state.copyWith(
         exporting: false,
         savingToLibrary: false,
@@ -449,32 +491,51 @@ class ExportNotifier extends Notifier<ExportState> {
         clearSavedDestination: true,
         clearWorkId: true,
         clearSuccess: true,
+        clearInterruptedExport: true,
       );
     } on AppException catch (e) {
       await FileCacheManager.deleteIfExists(tempPath);
+      await progressStorage.clear();
+      final failure = classifyExportFailure(e);
       state = state.copyWith(
         exporting: false,
         savingToLibrary: false,
         progress: 0,
-        errorMessage: e.message,
+        errorMessage: failure.reason,
+        canRetryError: failure.retryable,
         clearOutputPath: true,
         clearLibraryLocation: true,
         clearSavedDestination: true,
         clearWorkId: true,
         clearSuccess: true,
+        clearInterruptedExport: true,
+      );
+      await notification.complete(
+        title: '导出失败',
+        body: failure.reason,
+        failed: true,
       );
     } catch (e) {
       await FileCacheManager.deleteIfExists(tempPath);
+      await progressStorage.clear();
+      final failure = classifyExportFailure(e);
       state = state.copyWith(
         exporting: false,
         savingToLibrary: false,
         progress: 0,
-        errorMessage: '导出失败，请重试：$e',
+        errorMessage: failure.reason,
+        canRetryError: failure.retryable,
         clearOutputPath: true,
         clearLibraryLocation: true,
         clearSavedDestination: true,
         clearWorkId: true,
         clearSuccess: true,
+        clearInterruptedExport: true,
+      );
+      await notification.complete(
+        title: '导出失败',
+        body: failure.reason,
+        failed: true,
       );
     } finally {
       await wakelock.disable();

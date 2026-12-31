@@ -27,7 +27,7 @@ class MethodChannelExportNotificationService
     try {
       final result = await _channel.invokeMethod<bool>('requestPermission');
       return result ?? false;
-    } on PlatformException {
+    } catch (_) {
       return false;
     }
   }

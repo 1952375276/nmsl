@@ -5,7 +5,7 @@ library;
 
 import 'dart:io';
 
-import '../core/errors/app_exception.dart';
+import '../errors/app_exception.dart';
 
 class ExportFailure {
   const ExportFailure({required this.reason, required this.retryable});
@@ -43,10 +43,7 @@ ExportFailure classifyExportFailure(Object error) {
     );
   }
   if (error is AppException) {
-    return ExportFailure(
-      reason: '${error.message}（可点「重试」）',
-      retryable: true,
-    );
+    return ExportFailure(reason: error.message, retryable: true);
   }
   if (text.contains('ffmpeg') || text.contains('codec') || text.contains('invalid data')) {
     return const ExportFailure(

@@ -162,6 +162,20 @@ class AudioLibraryNotifier extends Notifier<AudioLibraryState> {
     }
   }
 
+  /// 导入已缓存并提取过波形的音频（内置试玩示例使用）
+  Future<void> importCachedSource(AudioSource source) async {
+    final existing = state.sources.where((s) => s.id == source.id).toList();
+    final remaining = state.sources.where((s) => s.id != source.id).toList();
+    state = state.copyWith(
+      sources: [source, ...remaining],
+      selectedSource: source,
+      clearError: true,
+    );
+    if (existing.isEmpty || existing.first.cachedPath != source.cachedPath) {
+      await _persist();
+    }
+  }
+
   /// 选中某个已导入音频（如从「所有音频」点击进入裁剪页）
   void selectSource(AudioSource source) {
     state = state.copyWith(selectedSource: source, clearError: true);

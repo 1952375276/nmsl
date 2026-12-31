@@ -6,7 +6,7 @@ import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../utils/file_cache_manager.dart';
+import '../../core/utils/file_cache_manager.dart';
 
 class InterruptedExportInfo {
   const InterruptedExportInfo({

@@ -233,6 +233,67 @@ class _ExportPageState extends ConsumerState<ExportPage> {
                     label: const Text('开始导出'),
                   ),
                 ],
+                if (export.interruptedExport != null &&
+                    !export.busy &&
+                    export.outputPath == null) ...[
+                  const SizedBox(height: 14),
+                  SketchBox(
+                    fill: noteYellow,
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          '上次导出未完成',
+                          style: Theme.of(context)
+                              .textTheme
+                              .titleSmall
+                              ?.copyWith(color: HandDrawn.noteInk),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '${export.interruptedExport!.name} · '
+                          '${(export.interruptedExport!.progress * 100).round()}% · '
+                          '${_formatTime(export.interruptedExport!.startedAtMs)}',
+                          style: Theme.of(context)
+                              .textTheme
+                              .bodySmall
+                              ?.copyWith(color: HandDrawn.noteInk),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          children: [
+                            OutlinedButton.icon(
+                              key: const ValueKey('export_retry_interrupted_button'),
+                              onPressed: () async {
+                                await notifier.clearInterruptedExport();
+                                await notifier.startExport();
+                              },
+                              icon: const Icon(Icons.replay, size: 18),
+                              label: const Text('重新导出'),
+                            ),
+                            TextButton(
+                              onPressed: notifier.clearInterruptedExport,
+                              child: const Text('忽略'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                if (export.errorMessage != null &&
+                    export.canRetryError &&
+                    !export.busy) ...[
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    key: const ValueKey('export_retry_button'),
+                    onPressed: notifier.retryExport,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('重试导出'),
+                  ),
+                ],
                 if (export.outputPath != null && !export.busy) ...[
                   const SizedBox(height: 18),
                   Stack(
@@ -301,6 +362,13 @@ class _ExportPageState extends ConsumerState<ExportPage> {
         ),
       ),
     );
+  }
+
+  static String _pad(int n) => n.toString().padLeft(2, '0');
+
+  static String _formatTime(int millis) {
+    final date = DateTime.fromMillisecondsSinceEpoch(millis);
+    return '${date.month}月${date.day}日 ${_pad(date.hour)}:${_pad(date.minute)}';
   }
 
   static String _formatSize(int bytes) {
